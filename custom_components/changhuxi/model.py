@@ -2,7 +2,7 @@
 
 import math
 
-from .const import MODES
+from .const import BUZZER_BIT, MODES, SWITCH_MASK_VALID_MAX
 
 SENTINELS = {1073741824, -2147483648, -1073741824}
 
@@ -16,6 +16,9 @@ def decode(points: dict[int, int]) -> dict:
     temperature = points.get(13)
     humidity = points.get(14)
     rpm = points.get(2)
+    switch_mask = points.get(36)
+    if not isinstance(switch_mask, int) or not 0 <= switch_mask <= SWITCH_MASK_VALID_MAX:
+        switch_mask = None
     return {
         "power": power == 1 if power in (0, 1, 2) else None,
         "preset_mode": next((k for k, v in MODES.items() if v == mode), None),
@@ -43,6 +46,8 @@ def decode(points: dict[int, int]) -> dict:
         "rpm": rpm if rpm is not None and 0 <= rpm < 100000 else None,
         "child_lock": points.get(33) == 1 if points.get(33) in (0, 1) else None,
         "brightness": points.get(35),
+        "switch_mask": switch_mask,
+        "buzzer": bool(switch_mask & BUZZER_BIT) if switch_mask is not None else None,
         "error_code": points.get(5),
     }
 

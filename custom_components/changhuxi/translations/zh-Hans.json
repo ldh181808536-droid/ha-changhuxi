@@ -75,6 +75,9 @@
     "switch": {
       "child_lock": {
         "name": "童锁"
+      },
+      "buzzer": {
+        "name": "按键提示音"
       }
     },
     "select": {

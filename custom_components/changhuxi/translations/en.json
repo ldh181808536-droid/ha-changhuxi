@@ -75,6 +75,9 @@
     "switch": {
       "child_lock": {
         "name": "Child lock"
+      },
+      "buzzer": {
+        "name": "Button beep"
       }
     },
     "select": {

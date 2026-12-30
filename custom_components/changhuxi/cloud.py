@@ -246,11 +246,12 @@ def validate_control_points(points):
     if not points or any(
         type(index) is not int
         or type(value) is not int
-        or index not in (31, 32, 33, 35, 37)
+        or index not in (31, 32, 33, 35, 36, 37)
         or (index == 31 and value not in (0, 1))
         or (index == 32 and value not in (0, 1, 2, 3))
         or (index == 33 and value not in (0, 1))
         or (index == 35 and value not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 249))
+        or (index == 36 and not 0 <= value <= 0xFFFF)
         or (index == 37 and not 1 <= value <= 6)
         for index, value in points.items()
     ):

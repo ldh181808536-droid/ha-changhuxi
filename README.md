@@ -1,6 +1,6 @@
 # 畅呼吸 · Changhuxi for Home Assistant
 
-> 本仓库为 `ldh181808536-droid/ha-changhuxi`，基于社区项目 `lisiimage/ha-changhuxi` v0.1.3 修改：恢复童锁开关（`dp33`）和屏幕亮度选择（`dp35`：自动 / 关闭 / 1~8 档），沿用原项目的 MQTT TLS 控制链路。待实机验证。
+> 本仓库为 `ldh181808536-droid/ha-changhuxi`，基于社区项目 `lisiimage/ha-changhuxi` v0.1.3 修改：恢复童锁开关（`dp33`）、屏幕亮度选择（`dp35`：自动 / 关闭 / 1~8 档）和按键提示音开关（`dp36` bit0），沿用原项目的 MQTT TLS 控制链路。
 
 <img src="custom_components/changhuxi/brand/icon.png" width="128" alt="畅呼吸 Android App 图标">
 
@@ -13,7 +13,7 @@
 - 已验证设备协议：畅呼吸 A3xx 产品族（产品 ID `160fa6b1b95b03e9160fa6b1b95b2401`）。目前只有一台实际设备验证，不承诺其他型号兼容。
 - 电源、自动 / 手动 / 极速 / 睡眠、六档手动风速。
 - PM2.5、温度、湿度；电机转速和故障代码诊断。
-- 本 fork 恢复童锁（`dp33`）和屏幕亮度（`dp35`：自动 / 关闭 / 1~8 档）控制。
+- 本 fork 恢复童锁（`dp33`）、屏幕亮度（`dp35`：自动 / 关闭 / 1~8 档）和按键提示音（`dp36` bit0）控制。
 - 一个账号选择多台净化器；一台离线不会隐藏其他在线设备。多设备支持有模拟测试，尚未多台实机验收。
 
 **使用厂商云端，不是离线集成。** 不需要手机常开、不需要额外 Docker 服务，也不用手动提取 token。
