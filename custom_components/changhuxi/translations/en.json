@@ -68,6 +68,12 @@
       "rpm": {
         "name": "Motor speed"
       },
+      "filter_top_remaining": {
+        "name": "Top filter remaining"
+      },
+      "filter_bottom_remaining": {
+        "name": "Bottom filter remaining"
+      },
       "error_code": {
         "name": "Error code"
       }

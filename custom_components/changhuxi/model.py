@@ -5,6 +5,36 @@ import math
 from .const import BUZZER_BIT, MODES, SWITCH_MASK_VALID_MAX
 
 SENTINELS = {1073741824, -2147483648, -1073741824}
+FILTER_TIMING_MAX = 1840000
+FILTER_CCM_MIN = 2340000
+FILTER_CCM_MAX = 55840321
+FILTER_RESURRECT_MIN = 1870001
+FILTER_RESURRECT_MAX = 1900001
+FILTER_SENTINELS = {0xE0000000, 0x80000000, -536870912, -2147483648}
+
+
+def decode_filter(value):
+    """Decode a filter life datapoint into (percent, life type, raw value)."""
+    if value is None or value in FILTER_SENTINELS:
+        return None, None, value
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None, None, value
+    if 0 <= value <= FILTER_TIMING_MAX:
+        return round(value / FILTER_TIMING_MAX * 100, 1), "timing", value
+    if FILTER_CCM_MIN <= value <= FILTER_CCM_MAX:
+        return (
+            round(
+                (value - FILTER_CCM_MIN)
+                / (FILTER_CCM_MAX - FILTER_CCM_MIN)
+                * 100,
+                1,
+            ),
+            "ccm",
+            value,
+        )
+    if FILTER_RESURRECT_MIN <= value <= FILTER_RESURRECT_MAX:
+        return 100.0, "resurrect", value
+    return None, None, value
 
 
 def decode(points: dict[int, int]) -> dict:
@@ -19,6 +49,8 @@ def decode(points: dict[int, int]) -> dict:
     switch_mask = points.get(36)
     if not isinstance(switch_mask, int) or not 0 <= switch_mask <= SWITCH_MASK_VALID_MAX:
         switch_mask = None
+    top_percent, top_type, top_raw = decode_filter(points.get(38))
+    bottom_percent, bottom_type, bottom_raw = decode_filter(points.get(39))
     return {
         "power": power == 1 if power in (0, 1, 2) else None,
         "preset_mode": next((k for k, v in MODES.items() if v == mode), None),
@@ -49,6 +81,12 @@ def decode(points: dict[int, int]) -> dict:
         "switch_mask": switch_mask,
         "buzzer": bool(switch_mask & BUZZER_BIT) if switch_mask is not None else None,
         "error_code": points.get(5),
+        "filter_top_remaining": top_percent,
+        "filter_top_type": top_type,
+        "filter_top_raw": top_raw,
+        "filter_bottom_remaining": bottom_percent,
+        "filter_bottom_type": bottom_type,
+        "filter_bottom_raw": bottom_raw,
     }
 
 

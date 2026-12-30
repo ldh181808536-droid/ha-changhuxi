@@ -68,6 +68,12 @@
       "rpm": {
         "name": "电机转速"
       },
+      "filter_top_remaining": {
+        "name": "上滤芯剩余寿命"
+      },
+      "filter_bottom_remaining": {
+        "name": "下滤芯剩余寿命"
+      },
       "error_code": {
         "name": "故障代码"
       }

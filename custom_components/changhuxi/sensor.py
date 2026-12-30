@@ -46,6 +46,20 @@ DESCRIPTIONS = (
         entity_registry_enabled_default=False,
     ),
     SensorEntityDescription(
+        key="filter_top_remaining",
+        translation_key="filter_top_remaining",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:air-filter",
+    ),
+    SensorEntityDescription(
+        key="filter_bottom_remaining",
+        translation_key="filter_bottom_remaining",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:air-filter",
+    ),
+    SensorEntityDescription(
         key="error_code", translation_key="error_code", entity_category=EntityCategory.DIAGNOSTIC
     ),
 )
@@ -64,3 +78,17 @@ class ChanghuxiSensor(ChanghuxiEntity, SensorEntity):
     @property
     def native_value(self):
         return self.value.get(self.entity_description.key)
+
+    @property
+    def extra_state_attributes(self):
+        key = self.entity_description.key
+        if key == "filter_top_remaining":
+            prefix = "filter_top"
+        elif key == "filter_bottom_remaining":
+            prefix = "filter_bottom"
+        else:
+            return None
+        return {
+            "raw_value": self.value.get(f"{prefix}_raw"),
+            "life_type": self.value.get(f"{prefix}_type"),
+        }
