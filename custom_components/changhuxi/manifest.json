@@ -1,0 +1,14 @@
+{
+  "domain": "changhuxi",
+  "name": "Changhuxi",
+  "codeowners": [
+    "@ldh181808536-droid"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/ldh181808536-droid/ha-changhuxi",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/ldh181808536-droid/ha-changhuxi/issues",
+  "requirements": [],
+  "version": "0.1.4"
+}
