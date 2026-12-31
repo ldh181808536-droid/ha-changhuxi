@@ -221,24 +221,43 @@ class Client:
         return self.points
 
     def set(self, points):
-        """Send once and wait for subsequent datapoint pushes on this connection."""
+        """Send once, then confirm from datapoint pushes or a fresh snapshot."""
         validate_control_points(points)
         baseline = self.get()
         changed = {k: v for k, v in points.items() if baseline.get(k) != v}
-        expected = changed or points
+        if not changed:
+            # The purifier already reports the requested values. Sending a no-op
+            # command would never produce a confirmation push and used to end in
+            # a timeout that looked like a failed control.
+            return baseline
         self.reported.clear()
         payload = b"".join(
             struct.pack("!BHI", index, 0xA004, value) for index, value in points.items()
         )
-        self.request(7, b"\x60" + payload, 8)
-        deadline = time.monotonic() + 15
-        while not all(self.reported.get(k) == v for k, v in expected.items()):
+        error = None
+        try:
+            self.request(7, b"\x60" + payload, 8)
+            self._wait_for_points(points)
+            return {**baseline, **self.reported}
+        except (OSError, ValueError, ConnectionError) as err:
+            error = err
+        # The acknowledgement or push can be lost on a flaky cloud link even though
+        # the command took effect. Ask the purifier for its datapoints and accept the
+        # command only if they match what was requested.
+        self.socket.settimeout(10)
+        current = self.get()
+        if all(current.get(k) == v for k, v in points.items()):
+            return current
+        raise TimeoutError("Purifier did not confirm the requested datapoints") from error
+
+    def _wait_for_points(self, points, timeout=15):
+        deadline = time.monotonic() + timeout
+        while not all(self.reported.get(k) == v for k, v in points.items()):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("No datapoint push confirmed the command")
             self.socket.settimeout(remaining)
             self.receive()
-        return {**baseline, **self.reported}
 
 
 def validate_control_points(points):

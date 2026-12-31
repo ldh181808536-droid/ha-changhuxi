@@ -17,6 +17,11 @@ from .model import decode
 
 _LOGGER = logging.getLogger(__name__)
 
+_TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError)
+# A single missed poll is a normal cloud hiccup. Only after this many consecutive
+# failures (~90 s at the 30 s poll interval) is the purifier shown as unavailable.
+MAX_CONSECUTIVE_FAILURES = 3
+
 
 class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
     """Poll selected purifiers without blocking the HA event loop."""
@@ -28,6 +33,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.entry = entry
         self.devices = devices
         self.lock = asyncio.Lock()
+        self.failures: dict[str, int] = {}
 
     def _config(self, device_id):
         credentials = self.entry.data[CONF_CREDENTIALS]
@@ -61,15 +67,29 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                 device_id = str(device["id"])
                 try:
                     value = await self.hass.async_add_executor_job(self._read, device_id)
-                    result[device_id] = {**value, "available": True}
                 except CloudAuthenticationError as err:
                     raise ConfigEntryAuthFailed(
                         "Cloud authentication failed; sign in again"
                     ) from err
-                except (OSError, ValueError, ConnectionError) as err:
+                except _TRANSIENT_ERRORS as err:
                     _LOGGER.debug("A purifier query failed: %s", type(err).__name__)
-                    result[device_id] = {"available": False}
-        if not any(v["available"] for v in result.values()):
+                    failures = self.failures.get(device_id, 0) + 1
+                    self.failures[device_id] = failures
+                    previous = (self.data or {}).get(device_id)
+                    if (
+                        previous
+                        and previous.get("available")
+                        and failures < MAX_CONSECUTIVE_FAILURES
+                    ):
+                        # Bridge the hiccup with the last known reading instead of
+                        # blanking every card on the dashboard.
+                        result[device_id] = previous
+                    else:
+                        result[device_id] = {"available": False}
+                    continue
+                self.failures[device_id] = 0
+                result[device_id] = {**value, "available": True}
+        if not any(v.get("available") for v in result.values()) and not self.data:
             raise UpdateFailed("No selected purifier responded")
         return result
 
@@ -78,13 +98,31 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         async with self.lock:
             try:
                 actual = await self.hass.async_add_executor_job(self._control, device_id, points)
-                value = {**actual, "available": True}
             except CloudAuthenticationError as err:
                 self.entry.async_start_reauth(self.hass)
                 raise HomeAssistantError("Sign in to Changhuxi again") from err
-            except (OSError, ValueError, ConnectionError) as err:
-                self.async_set_updated_data({**(self.data or {}), device_id: {"available": False}})
+            except _TRANSIENT_ERRORS as err:
+                _LOGGER.warning(
+                    "Purifier %s did not confirm a control command (%s); re-reading state",
+                    device_id,
+                    type(err).__name__,
+                )
+                # Never mark the entities unavailable because a confirmation was lost:
+                # re-read the purifier, publish what it actually reports, and tell the user.
+                try:
+                    actual = await self.hass.async_add_executor_job(self._read, device_id)
+                except _TRANSIENT_ERRORS as verify_err:
+                    raise HomeAssistantError(
+                        "净化器未确认本次指令，且暂时读不到当前状态；卡片保留上一次读数，请稍后确认是否生效"
+                    ) from verify_err
+                self.failures[device_id] = 0
+                self.async_set_updated_data(
+                    {**(self.data or {}), device_id: {**actual, "available": True}}
+                )
                 raise HomeAssistantError(
-                    "Command outcome is uncertain; check the purifier before retrying"
+                    "净化器未确认本次指令，已重新读取实际状态，请查看后再决定是否重试"
                 ) from err
-            self.async_set_updated_data({**(self.data or {}), device_id: value})
+            self.failures[device_id] = 0
+            self.async_set_updated_data(
+                {**(self.data or {}), device_id: {**actual, "available": True}}
+            )
