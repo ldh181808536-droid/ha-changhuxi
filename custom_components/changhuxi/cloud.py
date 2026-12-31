@@ -9,6 +9,9 @@ import ssl
 import struct
 import time
 
+CONNECT_TIMEOUT = 6
+CONNECT_ATTEMPTS = 3
+
 
 def string(value):
     data = value.encode()
@@ -125,10 +128,9 @@ class Client:
         context = self.ssl_context or ssl.create_default_context()
         if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
             raise ValueError("MQTT requires certificate and hostname verification")
-        self.socket = socket.create_connection((c["host"], c["port"]), timeout=10)
         # Do not transmit MQTT credentials until the verified TLS handshake succeeds.
         # Certificate or handshake failures propagate; there is no plaintext fallback.
-        self.socket = context.wrap_socket(self.socket, server_hostname=c["host"])
+        self.socket = self._open_socket(c, context)
         self.socket.settimeout(10)
         self.send(
             0x10,
@@ -167,6 +169,29 @@ class Client:
             except OSError:
                 pass
             self.socket.close()
+
+    def _open_socket(self, config, context):
+        """Open the verified TLS connection, retrying only the connect phase.
+
+        Nothing has been sent yet, so a retry here can never duplicate a command.
+        The vendor cloud occasionally stalls a TCP/TLS handshake for ~10 s; a single
+        attempt used to surface as a failed control or an unavailable sensor.
+        """
+        last_error = None
+        for attempt in range(CONNECT_ATTEMPTS):
+            raw = None
+            try:
+                raw = socket.create_connection(
+                    (config["host"], config["port"]), timeout=CONNECT_TIMEOUT
+                )
+                return context.wrap_socket(raw, server_hostname=config["host"])
+            except (OSError, ssl.SSLError) as err:
+                last_error = err
+                if raw is not None:
+                    raw.close()
+                if attempt + 1 < CONNECT_ATTEMPTS:
+                    time.sleep(1 + attempt)
+        raise last_error
 
     def request(self, kind, payload, expected):
         self.mid = self.mid % 65535 + 1
