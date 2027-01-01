@@ -5,6 +5,7 @@ import hashlib
 import logging
 import random
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -32,6 +33,22 @@ _TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError)
 # A single missed poll is a normal cloud hiccup. Only after this many consecutive
 # failures (~90 s at the 30 s poll interval) is the purifier shown as unavailable.
 MAX_CONSECUTIVE_FAILURES = 3
+# 设备机械切换/云端推送可能晚于 ACK。锁定窗口内，旧状态快照不能把卡片闪回。
+EXPECTATION_TTL_SECONDS = 60.0
+# 窗口前段（命令刚被受理）出现相反读数一律视为迟到快照；
+# 超过这个时间后仍连续相反，才认为设备真的没执行，放开锁定。
+EXPECTATION_HOLD_SECONDS = 8.0
+EXPECTATION_MISMATCHES = 2
+
+
+@dataclass
+class _Expectation:
+    """In-flight command: keep the accepted state on screen while it settles."""
+
+    expiry: float
+    hold_until: float
+    points: dict[int, int]
+    mismatches: dict[int, int]
 
 
 def _random_interval() -> timedelta:
@@ -52,6 +69,8 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.lock = asyncio.Lock()
         self.failures: dict[str, int] = {}
         self._fast_until = 0.0
+        # device_id -> _Expectation
+        self._expectations: dict[str, _Expectation] = {}
         self._poll_guard = PollGuard(
             hass, f"{DOMAIN}_{entry.entry_id}", "畅呼吸净化器"
         )
@@ -59,6 +78,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
     async def _async_pause_poll(self, reason: Any) -> None:
         """拒绝/黑名单时停止自动轮询并推送告警。"""
         self._fast_until = 0.0
+        self._expectations.clear()
         self.update_interval = None
         await self._poll_guard.async_pause(reason)
 
@@ -129,6 +149,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                         result[device_id] = {"available": False}
                     continue
                 self.failures[device_id] = 0
+                value = self._apply_expectation(device_id, dict(value))
                 result[device_id] = {**value, "available": True}
         if not any(v.get("available") for v in result.values()) and not self.data:
             raise UpdateFailed("No selected purifier responded")
@@ -140,6 +161,58 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         if not self._poll_guard.paused:
             self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
             self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+
+    def _apply_expectation(
+        self, device_id: str, value: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Prevent an in-flight command from being overwritten by stale state.
+
+        旧实现只压 12 秒：设备机械动作慢一点，锁定一过期就先闪回旧状态、
+        再跳到真实状态，卡片来回抖两次。现在改为：
+        - 受理后 hold 窗口内的相反读数一律按迟到快照丢弃；
+        - hold 之后仍连续相反，才认定设备确实没执行并放开该点；
+        - 总锁定时长放宽，避免慢设备卡在窗口边缘抖。
+        """
+        now = time.monotonic()
+        expectation = self._expectations.get(device_id)
+        if expectation is None:
+            return value
+
+        if now >= expectation.expiry:
+            self._expectations.pop(device_id, None)
+            return value
+
+        released: list[int] = []
+        for point, wanted in expectation.points.items():
+            key = str(point)
+            if value.get(key) == wanted:
+                expectation.mismatches[point] = 0
+                continue
+            if now < expectation.hold_until:
+                value[key] = wanted
+                continue
+            expectation.mismatches[point] = expectation.mismatches.get(point, 0) + 1
+            if expectation.mismatches[point] < EXPECTATION_MISMATCHES:
+                value[key] = wanted
+                continue
+            # 连续相反读数：认定为设备真实状态，不再掩盖
+            released.append(point)
+
+        for point in released:
+            expectation.points.pop(point, None)
+        # 所有期望点都已由真实读数确认/放弃后，解除锁定
+        if not expectation.points:
+            self._expectations.pop(device_id, None)
+        return value
+
+    def _set_expectation(self, device_id: str, points: dict[int, int]) -> None:
+        now = time.monotonic()
+        self._expectations[device_id] = _Expectation(
+            expiry=now + EXPECTATION_TTL_SECONDS,
+            hold_until=now + EXPECTATION_HOLD_SECONDS,
+            points=dict(points),
+            mismatches={},
+        )
 
     async def async_control(self, device_id: str, points: dict[int, int]):
         """Send once, follow app semantics, and fast-poll for reported state."""
@@ -160,6 +233,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                     actual = None
                 if actual is not None:
                     self.failures[device_id] = 0
+                    actual = self._apply_expectation(device_id, dict(actual))
                     self.async_set_updated_data(
                         {**(self.data or {}), device_id: {**actual, "available": True}}
                     )
@@ -183,6 +257,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                         "净化器未确认本次指令，且暂时读不到当前状态；卡片保留上一次读数，请稍后确认是否生效"
                     ) from verify_err
                 self.failures[device_id] = 0
+                actual = self._apply_expectation(device_id, dict(actual))
                 self.async_set_updated_data(
                     {**(self.data or {}), device_id: {**actual, "available": True}}
                 )
@@ -193,11 +268,13 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             # 所有控制路径（包括仅收到 $8 ACK、尚未收到目标推送的情况）都进入
             # 2 秒快轮，由真实读数在随后几秒内收敛或回弹。
             self._schedule_fast_poll()
+            self._set_expectation(device_id, points)
             if not confirmed:
                 _LOGGER.info(
                     "Purifier %s accepted control before datapoints converged; fast polling",
                     device_id,
                 )
+            actual = self._apply_expectation(device_id, dict(actual))
             self.async_set_updated_data(
                 {**(self.data or {}), device_id: {**actual, "available": True}}
             )
