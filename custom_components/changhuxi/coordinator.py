@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import random
 from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
@@ -23,12 +24,17 @@ _TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError)
 MAX_CONSECUTIVE_FAILURES = 3
 
 
+def _random_interval() -> timedelta:
+    """在 30 秒基准的 75%~150% 之间随机取值，避免固定频率轮询云端。"""
+    return timedelta(seconds=random.randint(22, 45))
+
+
 class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
     """Poll selected purifiers without blocking the HA event loop."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, devices: list[dict]):
         super().__init__(
-            hass, _LOGGER, name=DOMAIN, config_entry=entry, update_interval=timedelta(seconds=30)
+            hass, _LOGGER, name=DOMAIN, config_entry=entry, update_interval=_random_interval()
         )
         self.entry = entry
         self.devices = devices
@@ -61,6 +67,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         return decode(self._read_points(device_id))
 
     async def _async_update_data(self):
+        self.update_interval = _random_interval()
         result = {}
         async with self.lock:
             for device in self.devices:
