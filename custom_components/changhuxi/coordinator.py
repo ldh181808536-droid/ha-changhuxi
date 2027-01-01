@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import logging
 import random
+import time
 from datetime import timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -13,8 +15,16 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util.ssl import client_context
 
 from .cloud import Client, CloudAuthenticationError
-from .const import CONF_CREDENTIALS, CONF_RESOURCE, DOMAIN
+from .const import (
+    CONF_CREDENTIALS,
+    CONF_RESOURCE,
+    DOMAIN,
+    FAST_POLL_DURATION_SECONDS,
+    FAST_POLL_INTERVAL_SECONDS,
+    IDLE_SCAN_RANGE_SECONDS,
+)
 from .model import decode
+from .poll_guard import PollGuard, is_poll_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,8 +35,9 @@ MAX_CONSECUTIVE_FAILURES = 3
 
 
 def _random_interval() -> timedelta:
-    """在 30 秒基准的 75%~150% 之间随机取值，避免固定频率轮询云端。"""
-    return timedelta(seconds=random.randint(22, 45))
+    """空闲 5~10 分钟随机，避免固定频率轮询云端。"""
+    low, high = IDLE_SCAN_RANGE_SECONDS
+    return timedelta(seconds=random.randint(low, high))
 
 
 class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
@@ -40,6 +51,23 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.devices = devices
         self.lock = asyncio.Lock()
         self.failures: dict[str, int] = {}
+        self._fast_until = 0.0
+        self._poll_guard = PollGuard(
+            hass, f"{DOMAIN}_{entry.entry_id}", "畅呼吸净化器"
+        )
+
+    async def _async_pause_poll(self, reason: Any) -> None:
+        """拒绝/黑名单时停止自动轮询并推送告警。"""
+        self._fast_until = 0.0
+        self.update_interval = None
+        await self._poll_guard.async_pause(reason)
+
+    async def async_manual_refresh(self) -> None:
+        """手动刷新：恢复轮询后再拉取一次。"""
+        self._fast_until = 0.0
+        self._poll_guard.reset()
+        self.update_interval = _random_interval()
+        await self.async_refresh()
 
     def _config(self, device_id):
         credentials = self.entry.data[CONF_CREDENTIALS]
@@ -67,7 +95,8 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         return decode(self._read_points(device_id))
 
     async def _async_update_data(self):
-        self.update_interval = _random_interval()
+        if time.monotonic() >= self._fast_until and not self._poll_guard.paused:
+            self.update_interval = _random_interval()
         result = {}
         async with self.lock:
             for device in self.devices:
@@ -75,10 +104,14 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                 try:
                     value = await self.hass.async_add_executor_job(self._read, device_id)
                 except CloudAuthenticationError as err:
+                    await self._async_pause_poll(f"云账号认证失败: {err}")
                     raise ConfigEntryAuthFailed(
                         "Cloud authentication failed; sign in again"
                     ) from err
                 except _TRANSIENT_ERRORS as err:
+                    if is_poll_blocked(err):
+                        await self._async_pause_poll(err)
+                        raise UpdateFailed(f"畅呼吸轮询已暂停: {err}") from err
                     _LOGGER.debug("A purifier query failed: %s", type(err).__name__)
                     failures = self.failures.get(device_id, 0) + 1
                     self.failures[device_id] = failures
@@ -98,6 +131,8 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                 result[device_id] = {**value, "available": True}
         if not any(v.get("available") for v in result.values()) and not self.data:
             raise UpdateFailed("No selected purifier responded")
+        if self._poll_guard.paused:
+            self._poll_guard.reset()
         return result
 
     async def async_control(self, device_id: str, points: dict[int, int]):
@@ -106,9 +141,13 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             try:
                 actual = await self.hass.async_add_executor_job(self._control, device_id, points)
             except CloudAuthenticationError as err:
+                await self._async_pause_poll(f"云账号认证失败: {err}")
                 self.entry.async_start_reauth(self.hass)
                 raise HomeAssistantError("Sign in to Changhuxi again") from err
             except _TRANSIENT_ERRORS as err:
+                if is_poll_blocked(f"{err} {getattr(err, '__cause__', '')}"):
+                    await self._async_pause_poll(err)
+                    raise HomeAssistantError(f"畅呼吸拒绝访问，已暂停自动轮询: {err}") from err
                 _LOGGER.warning(
                     "Purifier %s did not confirm a control command (%s); re-reading state",
                     device_id,
@@ -130,6 +169,9 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                     "净化器未确认本次指令，已重新读取实际状态，请查看后再决定是否重试"
                 ) from err
             self.failures[device_id] = 0
+            if not self._poll_guard.paused:
+                self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
+                self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
             self.async_set_updated_data(
                 {**(self.data or {}), device_id: {**actual, "available": True}}
             )
