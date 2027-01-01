@@ -14,7 +14,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.ssl import client_context
 
-from .cloud import Client, CloudAuthenticationError
+from .cloud import Client, CloudAuthenticationError, ControlRejectedError
 from .const import (
     CONF_CREDENTIALS,
     CONF_RESOURCE,
@@ -89,7 +89,8 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
 
     def _control(self, device_id, points):
         with Client(self._config(device_id), client_context()) as client:
-            return decode(client.set(points))
+            result = client.set(points)
+            return decode(result), client.last_control_confirmed
 
     def _read(self, device_id):
         return decode(self._read_points(device_id))
@@ -135,15 +136,34 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             self._poll_guard.reset()
         return result
 
+    def _schedule_fast_poll(self) -> None:
+        if not self._poll_guard.paused:
+            self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
+            self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+
     async def async_control(self, device_id: str, points: dict[int, int]):
-        """Send once, verify, and publish actual state immediately."""
+        """Send once, follow app semantics, and fast-poll for reported state."""
         async with self.lock:
             try:
-                actual = await self.hass.async_add_executor_job(self._control, device_id, points)
+                actual, confirmed = await self.hass.async_add_executor_job(
+                    self._control, device_id, points
+                )
             except CloudAuthenticationError as err:
                 await self._async_pause_poll(f"云账号认证失败: {err}")
                 self.entry.async_start_reauth(self.hass)
                 raise HomeAssistantError("Sign in to Changhuxi again") from err
+            except ControlRejectedError as err:
+                self._schedule_fast_poll()
+                try:
+                    actual = await self.hass.async_add_executor_job(self._read, device_id)
+                except _TRANSIENT_ERRORS:
+                    actual = None
+                if actual is not None:
+                    self.failures[device_id] = 0
+                    self.async_set_updated_data(
+                        {**(self.data or {}), device_id: {**actual, "available": True}}
+                    )
+                raise HomeAssistantError(f"净化器拒绝了本次指令: {err}") from err
             except _TRANSIENT_ERRORS as err:
                 if is_poll_blocked(f"{err} {getattr(err, '__cause__', '')}"):
                     await self._async_pause_poll(err)
@@ -154,7 +174,8 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                     type(err).__name__,
                 )
                 # Never mark the entities unavailable because a confirmation was lost:
-                # re-read the purifier, publish what it actually reports, and tell the user.
+                # fast-poll and re-read the purifier, publish what it actually reports.
+                self._schedule_fast_poll()
                 try:
                     actual = await self.hass.async_add_executor_job(self._read, device_id)
                 except _TRANSIENT_ERRORS as verify_err:
@@ -169,9 +190,14 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                     "净化器未确认本次指令，已重新读取实际状态，请查看后再决定是否重试"
                 ) from err
             self.failures[device_id] = 0
-            if not self._poll_guard.paused:
-                self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
-                self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+            # 所有控制路径（包括仅收到 $8 ACK、尚未收到目标推送的情况）都进入
+            # 2 秒快轮，由真实读数在随后几秒内收敛或回弹。
+            self._schedule_fast_poll()
+            if not confirmed:
+                _LOGGER.info(
+                    "Purifier %s accepted control before datapoints converged; fast polling",
+                    device_id,
+                )
             self.async_set_updated_data(
                 {**(self.data or {}), device_id: {**actual, "available": True}}
             )

@@ -46,6 +46,10 @@ class CloudAuthenticationError(ProtocolError):
     """Cloud identity is no longer valid."""
 
 
+class ControlRejectedError(ConnectionError):
+    """Device/cloud explicitly rejected a control request."""
+
+
 class Client:
     def __init__(self, config, ssl_context=None):
         self.config = config
@@ -54,6 +58,7 @@ class Client:
         self.socket = None
         self.mid = secrets.randbelow(65000) + 1
         self.points = {}
+        self.last_control_confirmed = True
 
     def send(self, header, data):
         size = len(data)
@@ -222,7 +227,9 @@ class Client:
                 and int.from_bytes(body[:2], "big") == request_id
             ):
                 if body[2]:
-                    raise ConnectionError(f"Xlink device rejected request: {body[2]}")
+                    raise ControlRejectedError(
+                        f"Xlink device rejected request: {body[2]}"
+                    )
                 return body[3:]
         raise TimeoutError("Xlink response timed out")
 
@@ -246,33 +253,63 @@ class Client:
         return self.points
 
     def set(self, points):
-        """Send once, then confirm from datapoint pushes or a fresh snapshot."""
+        """Send once and reconcile like the app: ACK accepts, push/get confirms.
+
+        A lost $6 push is not a failed operation. Once the $7 write has been
+        accepted (or a fallback read shows it applied), return the best known
+        state and let the coordinator fast-poll for the real reported values.
+        """
         validate_control_points(points)
         baseline = self.get()
         changed = {k: v for k, v in points.items() if baseline.get(k) != v}
         if not changed:
             # The purifier already reports the requested values. Sending a no-op
-            # command would never produce a confirmation push and used to end in
-            # a timeout that looked like a failed control.
+            # command would never produce a confirmation push.
+            self.last_control_confirmed = True
             return baseline
         self.reported.clear()
         payload = b"".join(
             struct.pack("!BHI", index, 0xA004, value) for index, value in points.items()
         )
+        acked = False
         error = None
         try:
+            # $8 response with result 0 is the command channel's acceptance.
             self.request(7, b"\x60" + payload, 8)
-            self._wait_for_points(points)
+            acked = True
+            # Give the device's normal $6 datapoint push a short chance.
+            self._wait_for_points(points, timeout=2)
+            self.last_control_confirmed = True
             return {**baseline, **self.reported}
+        except ControlRejectedError:
+            self.last_control_confirmed = False
+            raise
         except (OSError, ValueError, ConnectionError) as err:
             error = err
         # The acknowledgement or push can be lost on a flaky cloud link even though
         # the command took effect. Ask the purifier for its datapoints and accept the
         # command only if they match what was requested.
-        self.socket.settimeout(10)
-        current = self.get()
+        try:
+            self.socket.settimeout(10)
+            current = self.get()
+        except (OSError, ValueError, ConnectionError) as read_err:
+            self.last_control_confirmed = False
+            if acked:
+                # Accepted by the cloud/device channel, only the follow-up read failed.
+                return {**baseline, **points}
+            raise TimeoutError(
+                "Purifier did not confirm the requested datapoints"
+            ) from read_err
         if all(current.get(k) == v for k, v in points.items()):
+            self.last_control_confirmed = True
             return current
+        if acked:
+            # ACKed but device has not reported the new value yet (mechanical delay /
+            # delayed push). Publish the requested state optimistically and let the
+            # coordinator's 2 s fast poll reconcile with the real device state.
+            self.last_control_confirmed = False
+            return {**current, **points}
+        self.last_control_confirmed = False
         raise TimeoutError("Purifier did not confirm the requested datapoints") from error
 
     def _wait_for_points(self, points, timeout=15):
