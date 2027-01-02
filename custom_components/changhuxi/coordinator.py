@@ -17,12 +17,14 @@ from homeassistant.util.ssl import client_context
 
 from .cloud import Client, CloudAuthenticationError, ControlRejectedError
 from .const import (
+    BUZZER_BIT,
     CONF_CREDENTIALS,
     CONF_RESOURCE,
     DOMAIN,
     FAST_POLL_DURATION_SECONDS,
     FAST_POLL_INTERVAL_SECONDS,
     IDLE_SCAN_RANGE_SECONDS,
+    MODES,
 )
 from .model import decode
 from .poll_guard import PollGuard, is_poll_blocked
@@ -34,11 +36,65 @@ _TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError)
 # failures (~90 s at the 30 s poll interval) is the purifier shown as unavailable.
 MAX_CONSECUTIVE_FAILURES = 3
 # 设备机械切换/云端推送可能晚于 ACK。锁定窗口内，旧状态快照不能把卡片闪回。
-EXPECTATION_TTL_SECONDS = 60.0
+EXPECTATION_TTL_SECONDS = 120.0
 # 窗口前段（命令刚被受理）出现相反读数一律视为迟到快照；
 # 超过这个时间后仍连续相反，才认为设备真的没执行，放开锁定。
-EXPECTATION_HOLD_SECONDS = 8.0
+EXPECTATION_HOLD_SECONDS = 15.0
 EXPECTATION_MISMATCHES = 2
+
+
+def _point_matches(value: dict[str, Any], point: int, wanted: int) -> bool:
+    """Compare one raw datapoint against a decoded coordinator snapshot."""
+    if point == 31:
+        return value.get("power") == (wanted == 1)
+    if point == 32:
+        mode = next((k for k, v in MODES.items() if v == wanted), None)
+        return value.get("preset_mode") == mode
+    if point == 33:
+        return value.get("child_lock") == (wanted == 1)
+    if point == 35:
+        return value.get("brightness") == wanted
+    if point == 36:
+        return value.get("switch_mask") == wanted
+    if point == 37:
+        return value.get("gear") == wanted
+    return False
+
+
+def _apply_expected_point(value: dict[str, Any], point: int, wanted: int) -> None:
+    """Project one accepted raw datapoint into the decoded entity fields."""
+    if point == 31:
+        value["power"] = wanted == 1
+        if wanted == 0:
+            value["percentage"] = 0
+        return
+    if point == 32:
+        mode = next((k for k, v in MODES.items() if v == wanted), None)
+        value["preset_mode"] = mode
+        if mode == "turbo":
+            value["percentage"] = 100
+        elif mode == "sleep":
+            value["percentage"] = 17
+        elif mode == "manual":
+            gear = value.get("gear")
+            value["percentage"] = round(gear * 100 / 6) if gear in range(1, 7) else None
+        elif mode == "auto":
+            value["percentage"] = None
+        return
+    if point == 33:
+        value["child_lock"] = wanted == 1
+        return
+    if point == 35:
+        value["brightness"] = wanted
+        return
+    if point == 36:
+        value["switch_mask"] = wanted
+        value["buzzer"] = bool(wanted & BUZZER_BIT)
+        return
+    if point == 37:
+        value["gear"] = wanted
+        if value.get("preset_mode") == "manual":
+            value["percentage"] = round(wanted * 100 / 6)
 
 
 @dataclass
@@ -184,16 +240,15 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
 
         released: list[int] = []
         for point, wanted in expectation.points.items():
-            key = str(point)
-            if value.get(key) == wanted:
+            if _point_matches(value, point, wanted):
                 expectation.mismatches[point] = 0
                 continue
             if now < expectation.hold_until:
-                value[key] = wanted
+                _apply_expected_point(value, point, wanted)
                 continue
             expectation.mismatches[point] = expectation.mismatches.get(point, 0) + 1
             if expectation.mismatches[point] < EXPECTATION_MISMATCHES:
-                value[key] = wanted
+                _apply_expected_point(value, point, wanted)
                 continue
             # 连续相反读数：认定为设备真实状态，不再掩盖
             released.append(point)
@@ -243,27 +298,25 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                     await self._async_pause_poll(err)
                     raise HomeAssistantError(f"畅呼吸拒绝访问，已暂停自动轮询: {err}") from err
                 _LOGGER.warning(
-                    "Purifier %s did not confirm a control command (%s); re-reading state",
+                    "Purifier %s did not confirm a control command (%s); holding optimistic state and fast-polling",
                     device_id,
                     type(err).__name__,
                 )
-                # Never mark the entities unavailable because a confirmation was lost:
-                # fast-poll and re-read the purifier, publish what it actually reports.
+                # 指令可能只是回执/推送到得慢：先保留目标状态进入快轮，避免卡片瞬间闪回。
+                # 若设备确实没执行，hold 窗口结束且连续多轮仍相反后会自然回落到真实状态。
                 self._schedule_fast_poll()
+                self._set_expectation(device_id, points)
                 try:
                     actual = await self.hass.async_add_executor_job(self._read, device_id)
-                except _TRANSIENT_ERRORS as verify_err:
-                    raise HomeAssistantError(
-                        "净化器未确认本次指令，且暂时读不到当前状态；卡片保留上一次读数，请稍后确认是否生效"
-                    ) from verify_err
+                except _TRANSIENT_ERRORS:
+                    previous = (self.data or {}).get(device_id) or {}
+                    actual = dict(previous)
                 self.failures[device_id] = 0
                 actual = self._apply_expectation(device_id, dict(actual))
                 self.async_set_updated_data(
                     {**(self.data or {}), device_id: {**actual, "available": True}}
                 )
-                raise HomeAssistantError(
-                    "净化器未确认本次指令，已重新读取实际状态，请查看后再决定是否重试"
-                ) from err
+                return
             self.failures[device_id] = 0
             # 所有控制路径（包括仅收到 $8 ACK、尚未收到目标推送的情况）都进入
             # 2 秒快轮，由真实读数在随后几秒内收敛或回弹。
