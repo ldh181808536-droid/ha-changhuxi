@@ -42,7 +42,7 @@ _TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError, TimeoutError)
 MAX_CONSECUTIVE_FAILURES = 3
 # 控制后先把目标状态立即画在卡片上（和 App 点下去立刻变一致），
 # 等待设备 $6 推送确认；12 秒内相反读数视为迟到快照，不闪回。
-EXPECTATION_TTL_SECONDS = 30.0
+EXPECTATION_TTL_SECONDS = 24.0
 EXPECTATION_HOLD_SECONDS = 12.0
 EXPECTATION_MISMATCHES = 2
 # $6 是设备真实上报；$a 缓存偶发滞后/字段撕裂，短期内以真实推送为准。
@@ -286,6 +286,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self._fast_until = 0.0
         self._expectations.clear()
         self.update_interval = None
+        self._schedule_refresh()
         await self._poll_guard.async_pause(reason)
 
     async def async_manual_refresh(self) -> None:
@@ -347,6 +348,9 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         if not self._poll_guard.paused:
             self._fast_until = time.monotonic() + FAST_POLL_DURATION_SECONDS
             self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
+            # The update_interval setter does not reschedule an already armed
+            # DataUpdateCoordinator timer; do it explicitly or fast poll never runs.
+            self._schedule_refresh()
 
     def _apply_expectation(
         self, device_id: str, value: dict[str, Any]
