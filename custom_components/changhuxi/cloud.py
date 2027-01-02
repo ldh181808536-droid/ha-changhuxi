@@ -778,9 +778,6 @@ class PersistentClient:
         device_id = str(device_id)
         validate_control_points(points)
         cached = dict(self.points.get(device_id) or {})
-        if cached and all(cached.get(k) == v for k, v in points.items()):
-            self.last_control_confirmed[device_id] = True
-            return cached
         payload = b"".join(
             struct.pack("!BHI", index, 0xA004, value)
             for index, value in points.items()
