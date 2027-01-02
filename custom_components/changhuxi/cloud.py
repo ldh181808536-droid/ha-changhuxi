@@ -368,7 +368,6 @@ class PersistentClient:
         self._stop = threading.Event()
         self._thread = None
         self._ever_connected = False
-        self._push_log_count = 0
 
     # ---- lifecycle -----------------------------------------------------
     def start(self):
@@ -677,9 +676,6 @@ class PersistentClient:
             if kind != 6 or length != len(payload) - 4 or payload[4] != 0x60:
                 raise ValueError("invalid datapoint push")
             points = data_points(payload[5:])
-            if self._push_log_count < 30:
-                self._push_log_count += 1
-                _LOGGER.warning("CHXDBG push %s %s", device_id, points)
             if points:
                 self.points.setdefault(device_id, {}).update(points)
                 if self.on_push is not None:
