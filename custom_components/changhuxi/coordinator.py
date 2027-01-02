@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import random
+import threading
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -15,7 +16,11 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.ssl import client_context
 
-from .cloud import Client, CloudAuthenticationError, ControlRejectedError
+from .cloud import (
+    CloudAuthenticationError,
+    ControlRejectedError,
+    PersistentClient,
+)
 from .const import (
     BUZZER_BIT,
     CONF_CREDENTIALS,
@@ -31,16 +36,29 @@ from .poll_guard import PollGuard, is_poll_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
-_TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError)
+_TRANSIENT_ERRORS = (OSError, ValueError, ConnectionError, TimeoutError)
 # A single missed poll is a normal cloud hiccup. Only after this many consecutive
 # failures (~90 s at the 30 s poll interval) is the purifier shown as unavailable.
 MAX_CONSECUTIVE_FAILURES = 3
-# 设备机械切换/云端推送可能晚于 ACK。锁定窗口内，旧状态快照不能把卡片闪回。
-EXPECTATION_TTL_SECONDS = 120.0
-# 窗口前段（命令刚被受理）出现相反读数一律视为迟到快照；
-# 超过这个时间后仍连续相反，才认为设备真的没执行，放开锁定。
-EXPECTATION_HOLD_SECONDS = 15.0
+# 控制后先把目标状态立即画在卡片上（和 App 点下去立刻变一致），
+# 等待设备 $6 推送确认；12 秒内相反读数视为迟到快照，不闪回。
+EXPECTATION_TTL_SECONDS = 30.0
+EXPECTATION_HOLD_SECONDS = 12.0
 EXPECTATION_MISMATCHES = 2
+# $6 是设备真实上报；$a 缓存偶发滞后/字段撕裂，短期内以真实推送为准。
+PUSH_AUTHORITY_SECONDS = 180.0
+
+
+def _percentage_for(power: bool | None, mode: str | None, gear: Any) -> int | None:
+    if not power:
+        return 0
+    if mode == "turbo":
+        return 100
+    if mode == "sleep":
+        return 17
+    if mode == "manual" and isinstance(gear, int) and 1 <= gear <= 6:
+        return round(gear * 100 / 6)
+    return None
 
 
 def _point_matches(value: dict[str, Any], point: int, wanted: int) -> bool:
@@ -65,21 +83,16 @@ def _apply_expected_point(value: dict[str, Any], point: int, wanted: int) -> Non
     """Project one accepted raw datapoint into the decoded entity fields."""
     if point == 31:
         value["power"] = wanted == 1
-        if wanted == 0:
-            value["percentage"] = 0
+        value["percentage"] = _percentage_for(
+            value["power"], value.get("preset_mode"), value.get("gear")
+        )
         return
     if point == 32:
         mode = next((k for k, v in MODES.items() if v == wanted), None)
         value["preset_mode"] = mode
-        if mode == "turbo":
-            value["percentage"] = 100
-        elif mode == "sleep":
-            value["percentage"] = 17
-        elif mode == "manual":
-            gear = value.get("gear")
-            value["percentage"] = round(gear * 100 / 6) if gear in range(1, 7) else None
-        elif mode == "auto":
-            value["percentage"] = None
+        value["percentage"] = _percentage_for(
+            value.get("power"), mode, value.get("gear")
+        )
         return
     if point == 33:
         value["child_lock"] = wanted == 1
@@ -93,8 +106,9 @@ def _apply_expected_point(value: dict[str, Any], point: int, wanted: int) -> Non
         return
     if point == 37:
         value["gear"] = wanted
-        if value.get("preset_mode") == "manual":
-            value["percentage"] = round(wanted * 100 / 6)
+        value["percentage"] = _percentage_for(
+            value.get("power"), value.get("preset_mode"), wanted
+        )
 
 
 @dataclass
@@ -114,7 +128,7 @@ def _random_interval() -> timedelta:
 
 
 class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
-    """Poll selected purifiers without blocking the HA event loop."""
+    """Persistent MQTT session + realtime pushes, app-style optimistic control."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, devices: list[dict]):
         super().__init__(
@@ -125,12 +139,148 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.lock = asyncio.Lock()
         self.failures: dict[str, int] = {}
         self._fast_until = 0.0
-        # device_id -> _Expectation
         self._expectations: dict[str, _Expectation] = {}
         self._poll_guard = PollGuard(
             hass, f"{DOMAIN}_{entry.entry_id}", "畅呼吸净化器"
         )
+        self._loop = hass.loop
+        self._client: PersistentClient | None = None
+        self._client_lock = threading.Lock()
+        self._raw: dict[str, dict[int, int]] = {}
+        self._raw_primed: dict[str, bool] = {}
+        self._raw_push_at: dict[str, dict[int, float]] = {}
+        self._needs_resync: dict[str, bool] = {}
+        self._client_was_connected = False
 
+    # ---- connection ----------------------------------------------------
+    def _base_config(self) -> dict:
+        credentials = self.entry.data[CONF_CREDENTIALS]
+        user_id = str(credentials["user_id"])
+        return {
+            "host": "smartisan-cm.xlink.cn",
+            "port": 1884,
+            "user_id": user_id,
+            "password": hashlib.md5(
+                (user_id + credentials["authorize"]).encode()
+            ).hexdigest().upper(),
+            "resource": self.entry.data[CONF_RESOURCE],
+        }
+
+    def _ensure_client(self) -> PersistentClient:
+        with self._client_lock:
+            if self._client is None:
+                client = PersistentClient(
+                    self._base_config(),
+                    [str(d["id"]) for d in self.devices],
+                    client_context(),
+                    on_push=self._on_push_threadsafe,
+                    on_state=self._on_connection_threadsafe,
+                )
+                self._client = client
+                client.start()
+            return self._client
+
+    async def async_shutdown(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            await self.hass.async_add_executor_job(client.stop)
+
+    def _on_push_threadsafe(self, device_id: str, points: dict[int, int]) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._handle_push, str(device_id), dict(points))
+        except RuntimeError:
+            pass
+
+    def _on_connection_threadsafe(self, connected: bool) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._handle_connection_state, bool(connected))
+        except RuntimeError:
+            pass
+
+    def _handle_connection_state(self, connected: bool) -> None:
+        if connected:
+            was = self._client_was_connected
+            self._client_was_connected = True
+            if not was and any(self._raw_primed.values()):
+                _LOGGER.info("Changhuxi MQTT reconnected; resyncing device state")
+                for device in self.devices:
+                    self._needs_resync[str(device["id"])] = True
+                self._schedule_fast_poll()
+                self.hass.async_create_task(self.async_request_refresh())
+        else:
+            self._client_was_connected = False
+
+    def _read_points(self, device_id):
+        return self._ensure_client().get(device_id)
+
+    def _control(self, device_id, points):
+        client = self._ensure_client()
+        result = client.set(device_id, points)
+        return result, client.last_control_confirmed.get(device_id, False)
+
+    # ---- snapshot/push merging ----------------------------------------
+    def _merge_snapshot(
+        self,
+        device_id: str,
+        fresh: dict[int, int],
+        snapshot_started: float,
+        resync: bool = False,
+    ) -> dict[int, int]:
+        cached = self._raw.setdefault(device_id, {})
+        push_at = self._raw_push_at.setdefault(device_id, {})
+        now = time.monotonic()
+        if resync or not cached:
+            if resync:
+                keep = {
+                    idx: val
+                    for idx, val in cached.items()
+                    if push_at.get(idx, 0.0) >= snapshot_started
+                }
+            else:
+                keep = {}
+            cached.clear()
+            push_at.clear()
+            cached.update(fresh)
+            for idx, val in keep.items():
+                cached[idx] = val
+                push_at[idx] = now
+            self._raw_primed[device_id] = True
+            return dict(cached)
+
+        for idx, val in fresh.items():
+            ts = push_at.get(idx)
+            if (
+                ts is not None
+                and now - ts < PUSH_AUTHORITY_SECONDS
+                and cached.get(idx) != val
+            ):
+                # $6 push is authoritative; $a snapshot is lagging/torn.
+                continue
+            cached[idx] = val
+        self._raw_primed[device_id] = True
+        return dict(cached)
+
+    def _handle_push(self, device_id: str, points: dict[int, int]) -> None:
+        if device_id not in {str(d["id"]) for d in self.devices}:
+            return
+        now = time.monotonic()
+        cached = self._raw.setdefault(device_id, {})
+        cached.update(points)
+        push_at = self._raw_push_at.setdefault(device_id, {})
+        for idx in points:
+            push_at[idx] = now
+        if not self._raw_primed.get(device_id):
+            return
+        value = self._apply_expectation(device_id, decode(dict(cached)))
+        new_value = {**value, "available": True}
+        data = dict(self.data or {})
+        if data.get(device_id) == new_value:
+            return
+        data[device_id] = new_value
+        self.async_set_updated_data(data)
+
+    # ---- coordinator ---------------------------------------------------
     async def _async_pause_poll(self, reason: Any) -> None:
         """拒绝/黑名单时停止自动轮询并推送告警。"""
         self._fast_until = 0.0
@@ -145,32 +295,6 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.update_interval = _random_interval()
         await self.async_refresh()
 
-    def _config(self, device_id):
-        credentials = self.entry.data[CONF_CREDENTIALS]
-        user_id = str(credentials["user_id"])
-        return {
-            "host": "smartisan-cm.xlink.cn",
-            "port": 1884,
-            "user_id": user_id,
-            "password": hashlib.md5((user_id + credentials["authorize"]).encode())
-            .hexdigest()
-            .upper(),
-            "resource": self.entry.data[CONF_RESOURCE],
-            "device_id": int(device_id),
-        }
-
-    def _read_points(self, device_id):
-        with Client(self._config(device_id), client_context()) as client:
-            return client.get()
-
-    def _control(self, device_id, points):
-        with Client(self._config(device_id), client_context()) as client:
-            result = client.set(points)
-            return decode(result), client.last_control_confirmed
-
-    def _read(self, device_id):
-        return decode(self._read_points(device_id))
-
     async def _async_update_data(self):
         if time.monotonic() >= self._fast_until and not self._poll_guard.paused:
             self.update_interval = _random_interval()
@@ -178,8 +302,11 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         async with self.lock:
             for device in self.devices:
                 device_id = str(device["id"])
+                snapshot_started = time.monotonic()
                 try:
-                    value = await self.hass.async_add_executor_job(self._read, device_id)
+                    fresh = await self.hass.async_add_executor_job(
+                        self._read_points, device_id
+                    )
                 except CloudAuthenticationError as err:
                     await self._async_pause_poll(f"云账号认证失败: {err}")
                     raise ConfigEntryAuthFailed(
@@ -198,14 +325,17 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                         and previous.get("available")
                         and failures < MAX_CONSECUTIVE_FAILURES
                     ):
-                        # Bridge the hiccup with the last known reading instead of
-                        # blanking every card on the dashboard.
+                        # Bridge the hiccup with the last known reading.
                         result[device_id] = previous
                     else:
                         result[device_id] = {"available": False}
                     continue
                 self.failures[device_id] = 0
-                value = self._apply_expectation(device_id, dict(value))
+                resync = self._needs_resync.pop(device_id, False)
+                raw = self._merge_snapshot(
+                    device_id, fresh, snapshot_started, resync=resync
+                )
+                value = self._apply_expectation(device_id, decode(raw))
                 result[device_id] = {**value, "available": True}
         if not any(v.get("available") for v in result.values()) and not self.data:
             raise UpdateFailed("No selected purifier responded")
@@ -221,27 +351,21 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
     def _apply_expectation(
         self, device_id: str, value: dict[str, Any]
     ) -> dict[str, Any]:
-        """Prevent an in-flight command from being overwritten by stale state.
-
-        旧实现只压 12 秒：设备机械动作慢一点，锁定一过期就先闪回旧状态、
-        再跳到真实状态，卡片来回抖两次。现在改为：
-        - 受理后 hold 窗口内的相反读数一律按迟到快照丢弃；
-        - hold 之后仍连续相反，才认定设备确实没执行并放开该点；
-        - 总锁定时长放宽，避免慢设备卡在窗口边缘抖。
-        """
+        """Keep accepted state until a real $6 push/get confirms it."""
         now = time.monotonic()
         expectation = self._expectations.get(device_id)
         if expectation is None:
             return value
-
         if now >= expectation.expiry:
             self._expectations.pop(device_id, None)
             return value
 
+        confirmed: list[int] = []
         released: list[int] = []
         for point, wanted in expectation.points.items():
             if _point_matches(value, point, wanted):
                 expectation.mismatches[point] = 0
+                confirmed.append(point)
                 continue
             if now < expectation.hold_until:
                 _apply_expected_point(value, point, wanted)
@@ -250,12 +374,12 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             if expectation.mismatches[point] < EXPECTATION_MISMATCHES:
                 _apply_expected_point(value, point, wanted)
                 continue
-            # 连续相反读数：认定为设备真实状态，不再掩盖
             released.append(point)
 
+        for point in confirmed:
+            expectation.points.pop(point, None)
         for point in released:
             expectation.points.pop(point, None)
-        # 所有期望点都已由真实读数确认/放弃后，解除锁定
         if not expectation.points:
             self._expectations.pop(device_id, None)
         return value
@@ -269,65 +393,63 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             mismatches={},
         )
 
+    def _publish_optimistic(self, device_id: str, points: dict[int, int]) -> None:
+        previous = (self.data or {}).get(device_id)
+        if not previous or not previous.get("available"):
+            return
+        value = dict(previous)
+        for point, wanted in points.items():
+            _apply_expected_point(value, point, wanted)
+        data = dict(self.data or {})
+        data[device_id] = {**value, "available": True}
+        self.async_set_updated_data(data)
+
     async def async_control(self, device_id: str, points: dict[int, int]):
-        """Send once, follow app semantics, and fast-poll for reported state."""
+        """App semantics: paint immediately, send once, reconcile via pushes."""
+        device_id = str(device_id)
+        self._set_expectation(device_id, points)
+        self._schedule_fast_poll()
+        self._publish_optimistic(device_id, points)
         async with self.lock:
             try:
-                actual, confirmed = await self.hass.async_add_executor_job(
+                _actual, confirmed = await self.hass.async_add_executor_job(
                     self._control, device_id, points
                 )
             except CloudAuthenticationError as err:
+                self._expectations.pop(device_id, None)
                 await self._async_pause_poll(f"云账号认证失败: {err}")
                 self.entry.async_start_reauth(self.hass)
                 raise HomeAssistantError("Sign in to Changhuxi again") from err
             except ControlRejectedError as err:
+                self._expectations.pop(device_id, None)
                 self._schedule_fast_poll()
                 try:
-                    actual = await self.hass.async_add_executor_job(self._read, device_id)
+                    fresh = await self.hass.async_add_executor_job(
+                        self._read_points, device_id
+                    )
                 except _TRANSIENT_ERRORS:
-                    actual = None
-                if actual is not None:
-                    self.failures[device_id] = 0
-                    actual = self._apply_expectation(device_id, dict(actual))
+                    fresh = None
+                if fresh is not None:
+                    raw = self._merge_snapshot(device_id, fresh, time.monotonic())
+                    actual = self._apply_expectation(device_id, decode(raw))
                     self.async_set_updated_data(
                         {**(self.data or {}), device_id: {**actual, "available": True}}
                     )
                 raise HomeAssistantError(f"净化器拒绝了本次指令: {err}") from err
             except _TRANSIENT_ERRORS as err:
                 if is_poll_blocked(f"{err} {getattr(err, '__cause__', '')}"):
+                    self._expectations.pop(device_id, None)
                     await self._async_pause_poll(err)
                     raise HomeAssistantError(f"畅呼吸拒绝访问，已暂停自动轮询: {err}") from err
                 _LOGGER.warning(
-                    "Purifier %s did not confirm a control command (%s); holding optimistic state and fast-polling",
+                    "Purifier %s control not acknowledged yet (%s); keeping optimistic state and waiting for push",
                     device_id,
                     type(err).__name__,
                 )
-                # 指令可能只是回执/推送到得慢：先保留目标状态进入快轮，避免卡片瞬间闪回。
-                # 若设备确实没执行，hold 窗口结束且连续多轮仍相反后会自然回落到真实状态。
-                self._schedule_fast_poll()
-                self._set_expectation(device_id, points)
-                try:
-                    actual = await self.hass.async_add_executor_job(self._read, device_id)
-                except _TRANSIENT_ERRORS:
-                    previous = (self.data or {}).get(device_id) or {}
-                    actual = dict(previous)
-                self.failures[device_id] = 0
-                actual = self._apply_expectation(device_id, dict(actual))
-                self.async_set_updated_data(
-                    {**(self.data or {}), device_id: {**actual, "available": True}}
-                )
+                # 保持乐观目标，等 $6 推送或快轮询自然确认；不报错、不回滚旧值。
                 return
             self.failures[device_id] = 0
-            # 所有控制路径（包括仅收到 $8 ACK、尚未收到目标推送的情况）都进入
-            # 2 秒快轮，由真实读数在随后几秒内收敛或回弹。
-            self._schedule_fast_poll()
-            self._set_expectation(device_id, points)
             if not confirmed:
-                _LOGGER.info(
-                    "Purifier %s accepted control before datapoints converged; fast polling",
-                    device_id,
+                _LOGGER.debug(
+                    "Purifier %s accepted control; waiting for $6 push", device_id
                 )
-            actual = self._apply_expectation(device_id, dict(actual))
-            self.async_set_updated_data(
-                {**(self.data or {}), device_id: {**actual, "available": True}}
-            )
