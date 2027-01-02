@@ -137,6 +137,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self.entry = entry
         self.devices = devices
         self.lock = asyncio.Lock()
+        self._control_lock = asyncio.Lock()
         self.failures: dict[str, int] = {}
         self._fast_until = 0.0
         self._expectations: dict[str, _Expectation] = {}
@@ -273,6 +274,7 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         if not self._raw_primed.get(device_id):
             return
         value = self._apply_expectation(device_id, decode(dict(cached)))
+        self._finish_fast_poll_if_idle()
         new_value = {**value, "available": True}
         data = dict(self.data or {})
         if data.get(device_id) == new_value:
@@ -338,6 +340,9 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
                 )
                 value = self._apply_expectation(device_id, decode(raw))
                 result[device_id] = {**value, "available": True}
+        if not self._expectations and time.monotonic() < self._fast_until and not self._poll_guard.paused:
+            self._fast_until = 0.0
+            self.update_interval = _random_interval()
         if not any(v.get("available") for v in result.values()) and not self.data:
             raise UpdateFailed("No selected purifier responded")
         if self._poll_guard.paused:
@@ -350,6 +355,14 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
             self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_SECONDS)
             # The update_interval setter does not reschedule an already armed
             # DataUpdateCoordinator timer; do it explicitly or fast poll never runs.
+            self._schedule_refresh()
+
+    def _finish_fast_poll_if_idle(self) -> None:
+        if self._expectations or self._poll_guard.paused:
+            return
+        if time.monotonic() < self._fast_until:
+            self._fast_until = 0.0
+            self.update_interval = _random_interval()
             self._schedule_refresh()
 
     def _apply_expectation(
@@ -414,7 +427,9 @@ class ChanghuxiCoordinator(DataUpdateCoordinator[dict]):
         self._set_expectation(device_id, points)
         self._schedule_fast_poll()
         self._publish_optimistic(device_id, points)
-        async with self.lock:
+        # Do not wait behind a slow background poll: the persistent MQTT
+        # session multiplexes requests, so send the command immediately.
+        async with self._control_lock:
             try:
                 _actual, confirmed = await self.hass.async_add_executor_job(
                     self._control, device_id, points
